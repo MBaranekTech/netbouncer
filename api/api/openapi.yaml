@@ -1,0 +1,525 @@
+openapi: 3.1.0
+info:
+  title: NetBouncer API
+  version: 0.4.0
+  description: |
+    Control and projection layer between ClickHouse (source of truth, full history)
+    and Redis (read model, only the currently active state, read at the edge by nginx/Lua).
+
+    **Topology:** ClickHouse and Scoring run only in a central ops cluster. Each environment
+    (test/stage/prod) has its own database `netbouncer_<env>` and its own API instance —
+    the API is environment-blind; the environment is determined by the database in `CLICKHOUSE_DSN`.
+
+    **Data model (canonical DDL: `deploy/sql/netbouncer.sql`):**
+    append-only tables; for each IP, the row with the newest `created_at` decides:
+    - `block_log` — blocklist and history; unblocking = a new row with `action=unblocked`.
+      A block is in effect when the newest row has `action=blocked` and `now()` falls
+      within the `block_from`–`block_to` window.
+    - `whitelist` — the newest row with `deleted=false` means a valid exception
+      (takes precedence over both the blocklist and CIDR ranges).
+    - `blocked_ranges` — blocked CIDR ranges from external feeds (Spamhaus
+      DROP); same append-only pattern as the whitelist (removal = a row with
+      `deleted=true`). Written by the internal feed syncer (spamhaus_drop) and
+      by the dashboard via POST /v1/ranges (manual ranges, source `dashboard`).
+    - `killswitch` — emergency brake for automatic blocks; the newest row wins.
+
+    The `value` fields on `/v1/blocks` are **individual IP addresses** (both IPv4 and IPv6) —
+    CIDR ranges live separately under `/v1/ranges` (feed + manual dashboard ranges).
+    Block counts are not read from the API — they are computed from the `access_log`
+    in ClickHouse. Prometheus metrics (number of blocked IPs and ranges, kill switch
+    state, age of the last feed sync) are exposed on the unauthenticated `GET /metrics`.
+
+    The NetBouncer API is the **only writer to ClickHouse**. Both the Dashboard and Scoring
+    write exclusively through this API. See `docs/ARCHITECTURE.md`.
+servers:
+  - url: http://netbouncer-api:8080
+    description: internal Docker/cluster network
+security:
+  - bearerAuth: []
+
+paths:
+  /v1/blocks:
+    get:
+      summary: List blocks (newest state per IP)
+      operationId: listBlocks
+      parameters:
+        - { name: source, in: query, schema: { $ref: '#/components/schemas/Source' } }
+        - { name: action, in: query, description: filter on the newest action (blocked/unblocked), schema: { $ref: '#/components/schemas/Action' } }
+        - name: active
+          in: query
+          description: true = only currently enforced (action=blocked and now() within the window)
+          schema: { type: boolean }
+        - { name: q, in: query, description: substring filter over IPs, schema: { type: string } }
+        - { name: limit,  in: query, schema: { type: integer, default: 100, maximum: 1000 } }
+        - { name: offset, in: query, schema: { type: integer, default: 0 } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/BlockEntry' } }
+                  total: { type: integer }
+    post:
+      summary: Create a block (Dashboard manually, Scoring one at a time)
+      operationId: upsertBlock
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BlockUpsert' }
+      responses:
+        '200': { description: Blocked, content: { application/json: { schema: { $ref: '#/components/schemas/BlockEntry' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '423': { $ref: '#/components/responses/KillSwitchLocked' }
+
+  /v1/blocks/bulk:
+    post:
+      summary: Bulk blocks (Scoring)
+      description: When the kill switch is enabled, automatic (non-dashboard) items are rejected per item in the `errors` array.
+      operationId: bulkUpsertBlocks
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  maxItems: 10000
+                  items: { $ref: '#/components/schemas/BlockUpsert' }
+      responses:
+        '200':
+          description: Batch result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  accepted: { type: integer }
+                  rejected: { type: integer }
+                  errors:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        value: { type: string }
+                        error: { type: string }
+
+  /v1/blocks/{value}:
+    parameters:
+      - name: value
+        in: path
+        required: true
+        description: IP address (IPv4 or IPv6)
+        schema: { type: string }
+    get:
+      summary: Current state of an IP (its newest block_log row)
+      operationId: getBlock
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/BlockEntry' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      summary: Unblock (new row with action=unblocked)
+      operationId: deleteBlock
+      parameters:
+        - { name: reason, in: query, description: reason for unblocking (added to the reason JSON of the new row), schema: { type: string } }
+      responses:
+        '204': { description: Unblocked }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { description: The IP has no history, or its newest row is already unblocked }
+
+  /v1/blocks/{value}/history:
+    parameters:
+      - { name: value, in: path, required: true, schema: { type: string } }
+    get:
+      summary: Full manipulation history for the given IP (all block_log rows, oldest first)
+      operationId: getBlockHistory
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/BlockEntry' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /v1/ip/{ip}/status:
+    parameters:
+      - { name: ip, in: path, required: true, schema: { type: string } }
+    get:
+      summary: Effective decision for a specific IP (whitelist > exact block > CIDR range > none)
+      description: |
+        Endpoint for explaining a 403: returns WHICH rule blocks the IP.
+        `matched_rule` = the exact block_log row, `matched_range` = the blocked
+        CIDR range containing the IP (longest prefix wins; an exact row takes
+        precedence over a range, the whitelist over both).
+      operationId: getIpStatus
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ip: { type: string }
+                  decision: { type: string, enum: [allow, block, none] }
+                  matched_rule: { $ref: '#/components/schemas/BlockEntry' }
+                  matched_range: { $ref: '#/components/schemas/RangeEntry' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /v1/ranges:
+    get:
+      summary: List blocked CIDR ranges (newest state per range)
+      description: >
+        Ranges are populated by the internal feed syncer (Spamhaus DROP, source `spamhaus_drop`)
+        and manually by the dashboard via POST (source `dashboard`).
+      operationId: listRanges
+      parameters:
+        - { name: source, in: query, description: "spamhaus_drop | dashboard", schema: { type: string } }
+        - name: active
+          in: query
+          description: true = only currently enforced (newest row not deleted)
+          schema: { type: boolean }
+        - { name: q, in: query, description: substring filter over CIDRs, schema: { type: string } }
+        - { name: limit,  in: query, schema: { type: integer, default: 100, maximum: 5000 } }
+        - { name: offset, in: query, schema: { type: integer, default: 0 } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/RangeEntry' } }
+                  total: { type: integer }
+    post:
+      summary: Manually block a CIDR range (source=dashboard)
+      description: >
+        Writes a blocked_ranges row with source `dashboard` and immediately projects
+        it into Redis. The same breadth floor as for the feed applies (v4 max /8,
+        v6 max /19) — a broader range gets a 400. Manual ranges are never deleted
+        by the feed sync, the kill switch keeps them enforced (manual = non-automatic
+        source), and the reconciler re-asserts them against the table's one-year TTL.
+      operationId: blockRange
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [cidr]
+              properties:
+                cidr: { type: string, description: "CIDR; normalized to the masked network address (\"1.10.16.0/20\")" }
+                reason: { type: object, additionalProperties: true, description: "free-form JSON, typically {\"note\": \"...\"}" }
+      responses:
+        '200':
+          description: The written row
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RangeEntry' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /v1/ranges/{value}:
+    parameters:
+      - name: value
+        in: path
+        required: true
+        description: CIDR range; URL-encode the slash in the path segment ("1.10.16.0%2F20")
+        schema: { type: string }
+    delete:
+      summary: Unblock a manually blocked range (new row with deleted=true)
+      description: >
+        Only for ranges with source `dashboard`. Feed ranges return 400 —
+        the next sync would just re-list them anyway; exceptions for specific
+        IPs are handled by the whitelist.
+      operationId: deleteRange
+      responses:
+        '204': { description: Unblocked }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/ranges/{value}/history:
+    parameters:
+      - name: value
+        in: path
+        required: true
+        description: CIDR range; URL-encode the slash in the path segment ("1.10.16.0%2F20")
+        schema: { type: string }
+    get:
+      summary: Full history of the given range (all blocked_ranges rows, oldest first)
+      operationId: getRangeHistory
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/RangeEntry' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /v1/feeds:
+    get:
+      summary: Feed sync status (last run, range count, error)
+      operationId: listFeeds
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/FeedStatus' }
+
+  /v1/feeds/{feed}/sync:
+    parameters:
+      - { name: feed, in: path, required: true, description: "feed name (spamhaus_drop)", schema: { type: string } }
+    post:
+      summary: Synchronous feed sync (called by a k8s CronJob)
+      description: |
+        Downloads the feed and applies a snapshot diff. Runs synchronously so that
+        the calling CronJob's exit status reflects the outcome: 200 + what changed
+        (including `skipped=true` when the kill switch is enabled — that is
+        intentional, not an error), non-2xx on failure (the previous snapshot
+        remains enforced). Scheduling lives in k8s — Spamhaus allows at most
+        1 fetch/hour; on top of that, the API rejects a sync started less than
+        5 min after the previous one (429).
+
+        The snapshot is rejected as a whole (502) if it is untrustworthy: it
+        contains a range broader than /8 (IPv4) or /19 (IPv6), or it would
+        delist more than 30% of the stored ranges.
+      operationId: syncFeed
+      responses:
+        '200':
+          description: Sync result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  feed:      { type: string }
+                  added:     { type: integer }
+                  removed:   { type: integer }
+                  refreshed: { type: integer, description: "membership unchanged — overwritten reason, or re-assert of a row older than 90 days (because of the TTL)" }
+                  invalid:   { type: integer, description: "feed lines that failed CIDR validation" }
+                  skipped:   { type: boolean, description: "kill switch enabled — nothing was written" }
+        '404': { description: Unknown feed }
+        '429': { description: Sync ran too recently, or is currently running }
+        '502': { description: The feed could not be downloaded/parsed, or was rejected as untrustworthy (the previous snapshot remains) }
+
+  /v1/whitelist:
+    get:
+      summary: List valid whitelist exceptions (newest row not deleted)
+      operationId: listWhitelist
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/WhitelistEntry' } }
+    post:
+      summary: Add a whitelist exception (takes precedence over the blocklist)
+      operationId: addWhitelist
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WhitelistUpsert' }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/WhitelistEntry' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /v1/whitelist/{value}:
+    delete:
+      summary: Remove a whitelist exception (new row with deleted=true)
+      operationId: deleteWhitelist
+      parameters:
+        - { name: value, in: path, required: true, schema: { type: string } }
+      responses:
+        '204': { description: Removed }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /v1/killswitch:
+    get:
+      summary: State of the kill switch for automatic blocks
+      operationId: getKillSwitch
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/KillSwitch' } } } }
+    put:
+      summary: Toggle the kill switch (INSERT of the new state + immediate reconcile)
+      description: |
+        With `enabled=true`, automatic (non-dashboard) block writes are rejected
+        with HTTP 423 and the reconciler removes automatic blocks from the Redis
+        read model. Manual (dashboard) blocks keep working. `reason` is only
+        logged — the table carries only enabled + changed_at; the history = its
+        append-only rows (also visible in Grafana via the
+        `bouncer_killswitch_enabled` metric).
+      operationId: setKillSwitch
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              properties:
+                enabled: { type: boolean }
+                reason:  { type: string, description: "log only" }
+      responses:
+        '200': { description: New state, content: { application/json: { schema: { $ref: '#/components/schemas/KillSwitch' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /v1/reconcile:
+    post:
+      summary: Forced full reconcile ClickHouse → Redis
+      operationId: reconcile
+      responses:
+        '202': { description: Reconcile started }
+
+  /v1/version:
+    get:
+      summary: Current value of bouncer:version (for edge/ops)
+      operationId: getVersion
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  version: { type: integer }
+
+  /healthz:
+    get:
+      summary: Liveness
+      operationId: healthz
+      security: []
+      responses: { '200': { description: OK } }
+  /readyz:
+    get:
+      summary: Readiness (Redis + ClickHouse reachable)
+      operationId: readyz
+      security: []
+      responses: { '200': { description: OK }, '503': { description: Not ready } }
+  /metrics:
+    get:
+      summary: Prometheus metrics (bouncer_blocked_ips, bouncer_blocked_ranges, bouncer_killswitch_enabled, bouncer_feed_*)
+      operationId: metrics
+      security: []
+      responses: { '200': { description: OK, content: { text/plain: {} } } }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Per-service token (Dashboard / Scoring) in the Authorization header.
+
+  responses:
+    BadRequest:
+      description: Invalid input
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    NotFound:
+      description: Not found
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    KillSwitchLocked:
+      description: The kill switch is enabled — automatic blocks are rejected
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  schemas:
+    Action: { type: string, enum: [blocked, unblocked], description: "row state; upsert accepts only blocked (unblocking = DELETE). challenged will be added later." }
+    Source: { type: string, enum: [dashboard, scoring], description: "dashboard = manual; scoring = automatic (subject to the kill switch)" }
+
+    BlockUpsert:
+      type: object
+      required: [value, source]
+      properties:
+        value:      { type: string, description: "IP address (IPv4/IPv6); CIDR is not supported", examples: ["1.2.3.4", "2001:db8::1"] }
+        action:     { $ref: '#/components/schemas/Action', description: "optional; defaults to blocked" }
+        source:     { $ref: '#/components/schemas/Source' }
+        block_from: { type: string, format: date-time, description: "when the block starts (default now)" }
+        block_to:   { type: string, format: date-time, description: "when the block ends (default now+24h)" }
+        reason:
+          type: object
+          description: "free-form JSON – a note explaining why + additional info"
+          additionalProperties: true
+          examples: [{ note: "scanner: 200x 404 on wp-*", score: 91.5 }]
+
+    BlockEntry:
+      type: object
+      description: A single block_log row; for list/get endpoints, the newest row for the given IP (current state).
+      properties:
+        value:      { type: string }
+        action:     { $ref: '#/components/schemas/Action' }
+        source:     { $ref: '#/components/schemas/Source' }
+        block_from: { type: string, format: date-time }
+        block_to:   { type: string, format: date-time }
+        reason:     { type: object, additionalProperties: true }
+        created_at: { type: string, format: date-time }
+        active:     { type: boolean, description: "derived: action=blocked and now() within the window; in the history it is true only on the newest row (older rows do not determine enforcement)" }
+
+    WhitelistUpsert:
+      type: object
+      required: [value]
+      properties:
+        value:  { type: string, description: "IP address" }
+        reason: { type: object, additionalProperties: true }
+
+    WhitelistEntry:
+      type: object
+      properties:
+        value:      { type: string }
+        reason:     { type: object, additionalProperties: true }
+        created_at: { type: string, format: date-time }
+        deleted:    { type: boolean }
+
+    KillSwitch:
+      type: object
+      properties:
+        enabled:    { type: boolean }
+        changed_at: { type: string, format: date-time }
+
+    RangeEntry:
+      type: object
+      description: |
+        A single blocked_ranges row; for the list endpoint, the newest row for the
+        given range (current state). For Spamhaus DROP, `reason` carries `sblid`
+        (a reference to the SBL record — the explanation of WHY the range is
+        blocked) and `rir`.
+      properties:
+        cidr:       { type: string, examples: ["1.10.16.0/20", "2001:678:254::/48"] }
+        source:     { type: string, description: "spamhaus_drop (automatic — subject to the kill switch) | dashboard (manual — not subject to the kill switch)" }
+        reason:     { type: object, additionalProperties: true, examples: [{ sblid: "SBL256894", rir: "apnic" }] }
+        created_at: { type: string, format: date-time }
+        deleted:    { type: boolean, description: "true = the range was removed from the feed (delisted)" }
+        active:     { type: boolean, description: "derived: newest row and not deleted" }
+
+    FeedStatus:
+      type: object
+      description: Status of a single feed (in-memory — a restart resets it; the durable signal is the Prometheus metrics).
+      properties:
+        feed:            { type: string, examples: ["spamhaus_drop"] }
+        last_sync_at:    { type: string, format: date-time }
+        last_success_at: { type: string, format: date-time }
+        last_error:      { type: string }
+        records:         { type: integer, description: "ranges in the last successful snapshot" }
+        added:           { type: integer }
+        removed:         { type: integer }
+        skipped:         { type: boolean, description: "last sync skipped (kill switch)" }
+        copyright:       { type: string, description: "mandatory Spamhaus credit — display alongside the data" }
+
+    Error:
+      type: object
+      properties:
+        error:   { type: string }
+        details: { type: string }

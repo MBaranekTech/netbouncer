@@ -1,0 +1,96 @@
+# NetBouncer — full local stack.
+#
+#   docker compose up --build
+#
+#   http://localhost:8081  demo app protected by the edge (block yourself to test)
+#   http://localhost:3000  dashboard (sign in with: dev-dashboard-token)
+#   http://localhost:8080  netbouncer-api (REST + /metrics)
+#
+# The tokens below are development defaults — change them anywhere real.
+services:
+  edge:
+    build: ../edge
+    environment:
+      BOUNCER_REDIS_HOST: redis
+      BOUNCER_REDIS_PORT: "6379"
+      # BOUNCER_FAIL_OPEN: "true"      # default; set "false" to fail closed
+    ports:
+      - "8081:80"
+    depends_on:
+      redis:
+        condition: service_healthy
+      demo-app:
+        condition: service_started
+    restart: unless-stopped
+
+  demo-app:
+    # Stand-in for whatever the edge protects. Echoes request details.
+    image: traefik/whoami
+    restart: unless-stopped
+
+  netbouncer-api:
+    build: ../api
+    environment:
+      API_LISTEN: ":8080"
+      BOUNCER_REDIS_HOST: redis
+      BOUNCER_REDIS_PORT: "6379"
+      # The DSN's database selects the environment (netbouncer_test/_stage/_prod).
+      CLICKHOUSE_DSN: "clickhouse://netbouncer:netbouncer@clickhouse:9000/netbouncer_test"
+      RECONCILE_INTERVAL: "15s"
+      # API_AUTH_TOKENS format: "service:token,service:token"
+      API_AUTH_TOKENS: "dashboard:dev-dashboard-token,scoring:dev-scoring-token"
+    ports:
+      - "8080:8080"
+    depends_on:
+      redis:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    restart: unless-stopped
+
+  dashboard:
+    build: ../dashboard
+    ports:
+      - "3000:80"
+    depends_on:
+      - netbouncer-api
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    # Mirrors production sizing assumptions: the read model must survive
+    # eviction, hence allkeys-lru + the reconciler in netbouncer-api.
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8-alpine
+    environment:
+      CLICKHOUSE_DB: netbouncer_test
+      CLICKHOUSE_USER: netbouncer
+      CLICKHOUSE_PASSWORD: netbouncer
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes:
+      # initdb.d runs only on first init — on an existing volume apply DDL
+      # changes manually (see README) or recreate the volume. ./sql holds the
+      # canonical DDL; clickhouse-init.sh substitutes $CLICKHOUSE_DB for the
+      # reference `netbouncer` database name.
+      - ./sql:/sql:ro
+      - ./clickhouse-init.sh:/docker-entrypoint-initdb.d/clickhouse-init.sh:ro
+      - ch_data:/var/lib/clickhouse
+    healthcheck:
+      # 127.0.0.1, not localhost — busybox wget prefers ::1, which fails on
+      # hosts with IPv6 disabled even though the server is up on IPv4.
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8123/ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  ch_data:
